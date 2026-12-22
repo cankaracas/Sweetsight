@@ -9,6 +9,10 @@ extern HMODULE g_module;
 extern std::atomic<LONG> g_refCount;
 extern UINT g_cmdMsg;
 
+// Version & Registry configuration
+static constexpr LPCWSTR kSweetsightVersion = L"2.0";
+static constexpr LPCWSTR kSweetsightRegKey  = L"Software\\Sweetsight";
+
 // Unique COM CLSIDs for Sweetsight XAML Diagnostics TAPs inside explorer.exe
 // Taskbar (Windows.UI.Xaml.dll): {7A4C8F52-9B4E-4D8F-AC23-5F8E6D9B4A2A}
 static constexpr CLSID CLSID_SweetsightTaskbarTap = {

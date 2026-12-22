@@ -1,4 +1,4 @@
-﻿// Sweetsight Taskbar Module (v10 Liquid Glass Taskbar engine)
+// Sweetsight Taskbar Module (v10 Liquid Glass Taskbar engine)
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -39,6 +39,7 @@
 
 #include <shlobj.h>
 #include "common.h"
+#include "diag_log.h"
 #include "taskbar_module.h"
 #include "explorer_module.h"
 
@@ -59,6 +60,7 @@ constexpr UINT_PTR kTimerHoverCheck    = 0x54420104;
 constexpr UINT_PTR kTimerHideFallback  = 0x54420105;
 constexpr UINT_PTR kTimerInitialHide   = 0x54420106;
 constexpr UINT_PTR kTimerSettleRefresh = 0x54420107;
+constexpr UINT_PTR kTimerHealthConfirm = 0x54420108;
 constexpr UINT_PTR kTrayUITimerHide    = 2;
 constexpr UINT_PTR kTrayUITimerUnhide  = 3;
 constexpr UINT kWmXamlReapply        = WM_APP + 0x310;
@@ -74,7 +76,7 @@ constexpr UINT kTmReinstallHook      = WM_APP + 1;
 constexpr WPARAM kBootstrapMagic     = 0x54424253; // "TBBS"
 
 // Lock-free atomics for dedicated ABOVE_NORMAL WH_MOUSE_LL thread (zero syscalls/mutexes in hook)
-constexpr int kMaxMonEdges = 4;
+constexpr int kMaxMonEdges = 8;
 std::atomic<bool> g_anyTrayHidden{false};
 std::atomic<ULONGLONG> g_fsCooldownUntilTick{0};
 std::atomic<ULONGLONG> g_lastEdgePostTick{0};
@@ -494,6 +496,7 @@ public:
 
         EnsureTrayClampedVisible(trayHwnd);
         KillTimer(trayHwnd, kTrayUITimerHide);
+        SetTimer(trayHwnd, kTimerHealthConfirm, 10000, nullptr);
     }
 
     void OnVisualTreeMutation(InstanceHandle handle, LPCWSTR typeName, LPCWSTR elemName, VisualMutationType mutationType) {
@@ -572,12 +575,13 @@ public:
 
     // Runs strictly on Shell_TrayWnd UI thread! Idempotent â€” zero redundant Win32/XAML mutations!
     void ApplyOnUiThread(HWND trayHwnd) {
-        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd)) return;
+        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd) || IsTrayFaulted(trayHwnd)) return;
 
         UpdatePrimaryMonitorCache(trayHwnd);
         EnsureTrayClampedVisible(trayHwnd);
 
         xaml::FrameworkElement animTarget{nullptr};
+        bool hadFault = false;
         try {
             std::vector<xaml::FrameworkElement> roots = GetLiveRootsForTray(trayHwnd);
             for (auto& root : roots) {
@@ -588,7 +592,19 @@ public:
                 ApplyTransparencyRecursive(root, trayHwnd);
             }
             UpdateClickThroughAndPills(trayHwnd, roots);
-        } catch (...) {}
+        } catch (winrt::hresult_error const& e) {
+            if (e.code() == winrt::hresult(RPC_E_WRONG_THREAD)) {
+                // Skip cross-thread XAML root callback quietly without isolating primary tray
+                return;
+            }
+            hadFault = true;
+            RecordTrayFault(trayHwnd, L"ApplyOnUiThread", e.message().c_str());
+        } catch (...) {
+            hadFault = true;
+            RecordTrayFault(trayHwnd, L"ApplyOnUiThread", L"Unknown exception");
+        }
+        if (hadFault) return;
+        ClearTrayFaultCount(trayHwnd);
 
         bool scheduleInitHide = false;
         {
@@ -634,7 +650,7 @@ public:
     }
 
     void RevealTaskbarOnUiThread(HWND trayHwnd, bool fromSystemTrigger) {
-        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd)) return;
+        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd) || IsTrayFaulted(trayHwnd)) return;
         bool isFs = IsFullscreenCoveringTray(trayHwnd);
         if (!fromSystemTrigger && isFs) return;
 
@@ -673,8 +689,8 @@ public:
             st.state = VisState::Visible;
             st.triggerRgnApplied = false;
             st.fullscreenEmptyRgn = false;
+            RefreshAnyTrayHiddenLocked();
         }
-        g_anyTrayHidden.store(false, std::memory_order_release);
         g_lastEdgePostTick.store(0, std::memory_order_release);
 
         // Force-restore pill SetWindowRgn immediately on reveal (never let NULLREGION persist!)
@@ -718,7 +734,7 @@ public:
     }
 
     void HideTaskbarOnUiThread(HWND trayHwnd, bool immediate, bool forFullscreen) {
-        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd)) return;
+        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd) || IsTrayFaulted(trayHwnd)) return;
 
         KillTimer(trayHwnd, kTimerHoverCheck);
         KillTimer(trayHwnd, kTimerInitialHide);
@@ -761,8 +777,8 @@ public:
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_trayStates[trayHwnd].state = VisState::Hidden;
+                RefreshAnyTrayHiddenLocked();
             }
-            g_anyTrayHidden.store(true, std::memory_order_release);
             g_lastEdgePostTick.store(0, std::memory_order_release);
             ApplyEmptyRgnToTray(trayHwnd);
             return;
@@ -771,8 +787,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_trayStates[trayHwnd].state = VisState::Hiding;
+            RefreshAnyTrayHiddenLocked();
         }
-        g_anyTrayHidden.store(true, std::memory_order_release);
         g_lastEdgePostTick.store(0, std::memory_order_release);
 
         try {
@@ -808,8 +824,8 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_trayStates[trayHwnd].state = VisState::Hidden;
+            RefreshAnyTrayHiddenLocked();
         }
-        g_anyTrayHidden.store(true, std::memory_order_release);
         ApplyEmptyRgnToTray(trayHwnd);
     }
 
@@ -820,9 +836,9 @@ public:
             auto& st = m_trayStates[trayHwnd];
             if (st.animGen != gen || st.state != VisState::Hiding) return;
             st.state = VisState::Hidden;
+            RefreshAnyTrayHiddenLocked();
         }
         KillTimer(trayHwnd, kTimerHideFallback);
-        g_anyTrayHidden.store(true, std::memory_order_release);
         ApplyEmptyRgnToTray(trayHwnd);
     }
 
@@ -1000,6 +1016,8 @@ public:
         KillTimer(trayHwnd, kTimerHideFallback);
         KillTimer(trayHwnd, kTimerInitialHide);
         KillTimer(trayHwnd, kTimerSettleRefresh);
+        KillTimer(trayHwnd, kTimerHealthConfirm);
+        CircuitBreaker_MarkHealthy();
         if (m_evtAlive) {
             ResetEvent(m_evtAlive);
         }
@@ -1168,8 +1186,17 @@ public:
             RECT rgnBox{};
             int rgnType = GetWindowRgnBox(trayHwnd, &rgnBox);
 
-            out << L"=== Sweetsight v1.0 Diagnostics ===\n";
-            out << L"Version=v10 Active=" << (m_active.load() ? 1 : 0)
+            WinBuildInfo wb = GetWindowsBuildInfo();
+            size_t faultedCount = 0;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                faultedCount = m_faultedTrays.size();
+            }
+            out << L"=== Sweetsight v" << kSweetsightVersion << L" Diagnostics ===\n";
+            out << L"Version=v" << kSweetsightVersion << L" Active=" << (m_active.load() ? 1 : 0)
+                << L" WinBuild=" << wb.major << L"." << wb.minor << L"." << wb.build << L"." << wb.ubr
+                << L" SafeMode=" << (CircuitBreaker_IsSafeMode() ? 1 : 0)
+                << L" FaultedTrays=" << faultedCount
                 << L" VisState=" << stateStr
                 << L" AnimGen=" << stGen
                 << L" AnimTransY=" << animTransY
@@ -1180,7 +1207,7 @@ public:
                 << L" RgnBox=(" << rgnBox.left << L"," << rgnBox.top << L"," << rgnBox.right << L"," << rgnBox.bottom << L")"
                 << L" AppBarState=0x" << std::hex << abState << std::dec
                 << L" NormalH=" << GetNormalHeightForTray(trayHwnd)
-                << L" XamlDipH=" << m_xamlTaskbarDipH.load()
+                << L" XamlDipH=" << GetDipHeightForTray(trayHwnd)
                 << L" FullscreenActive=" << (IsFullscreenCoveringTray(trayHwnd) ? 1 : 0)
                 << L" ClampCount=" << m_clampCount.load()
                 << L" LastSwpOk=" << (m_lastSwpOk.load() ? 1 : 0)
@@ -1308,28 +1335,30 @@ public:
                 }
             }
 
-            auto roots = GetLiveRootsForTray(trayHwnd);
-            out << L"Tracked roots count: " << roots.size() << L"\n";
-            for (auto& r : roots) {
-                auto tr = r.Translation();
-                out << L"Root: " << winrt::get_class_name(r).c_str()
-                    << L" #" << r.Name().c_str()
-                    << L" Translation=(" << tr.x << L"," << tr.y << L"," << tr.z << L")"
-                    << L" Opacity=" << r.Opacity()
-                    << L" Vis=" << static_cast<int>(r.Visibility()) << L"\n";
-                try {
-                    auto vis = xaml::Hosting::ElementCompositionPreview::GetElementVisual(r);
-                    auto p = vis ? vis.Parent() : nullptr;
-                    for (int pi = 0; p && pi < 8; ++pi) {
-                        auto po = p.Offset();
-                        out << L"  Parent[" << pi << L"]: isVis=" << (p.IsVisible() ? 1 : 0)
-                            << L" op=" << p.Opacity()
-                            << L" off=(" << po.x << L"," << po.y << L"," << po.z << L")\n";
-                        p = p.Parent();
-                    }
-                } catch (...) {}
-                DumpElementRecursive(r, 0, out);
-            }
+            try {
+                auto roots = GetLiveRootsForTray(trayHwnd);
+                out << L"Tracked roots count: " << roots.size() << L"\n";
+                for (auto& r : roots) {
+                    try {
+                        auto tr = r.Translation();
+                        out << L"Root: " << winrt::get_class_name(r).c_str()
+                            << L" #" << r.Name().c_str()
+                            << L" Translation=(" << tr.x << L"," << tr.y << L"," << tr.z << L")"
+                            << L" Opacity=" << r.Opacity()
+                            << L" Vis=" << static_cast<int>(r.Visibility()) << L"\n";
+                        auto vis = xaml::Hosting::ElementCompositionPreview::GetElementVisual(r);
+                        auto p = vis ? vis.Parent() : nullptr;
+                        for (int pi = 0; p && pi < 8; ++pi) {
+                            auto po = p.Offset();
+                            out << L"  Parent[" << pi << L"]: isVis=" << (p.IsVisible() ? 1 : 0)
+                                << L" op=" << p.Opacity()
+                                << L" off=(" << po.x << L"," << po.y << L"," << po.z << L")\n";
+                            p = p.Parent();
+                        }
+                        DumpElementRecursive(r, 0, out);
+                    } catch (...) {}
+                }
+            } catch (...) {}
             out.flush();
             ExplorerController::Instance().AppendDump(out);
         } catch (...) {}
@@ -1340,13 +1369,42 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_lastGroups.erase(trayHwnd);
+            m_appliedRgnBoxes.erase(trayHwnd);
+            m_trayDipH.erase(trayHwnd);
             m_lastCenterPillSig.erase(trayHwnd);
             m_trayPillStyled.erase(trayHwnd);
             m_trayToTrayPill.erase(trayHwnd);
+            m_faultedTrays.erase(trayHwnd);
+            m_trayFaultCount.erase(trayHwnd);
         }
+        ClearWindowRegions(trayHwnd);
+        BootstrapSubclassAllTrays();
         UpdatePrimaryMonitorCache(trayHwnd);
         InitAppBarOnUiThread(trayHwnd);
-        ScheduleRefreshDebounced(trayHwnd);
+        ScheduleAllTrays(kWmXamlReapply);
+    }
+
+    void OnTrayDestroyed(HWND trayHwnd) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_subclassedTrays.erase(trayHwnd);
+            m_trayStates.erase(trayHwnd);
+            m_lastGroups.erase(trayHwnd);
+            m_appliedRgnBoxes.erase(trayHwnd);
+            m_trayDipH.erase(trayHwnd);
+            m_trayToCenterPill.erase(trayHwnd);
+            m_trayToTrayPill.erase(trayHwnd);
+            m_lastCenterPillSig.erase(trayHwnd);
+            m_trayPillStyled.erase(trayHwnd);
+            m_faultedTrays.erase(trayHwnd);
+            m_trayFaultCount.erase(trayHwnd);
+            for (auto it = m_trackedRoots.begin(); it != m_trackedRoots.end();) {
+                if (it->trayHwnd == trayHwnd) it = m_trackedRoots.erase(it);
+                else ++it;
+            }
+            RefreshAnyTrayHiddenLocked();
+        }
+        UpdatePrimaryMonitorCache(nullptr);
     }
 
     void OnRefreshTimer(HWND trayHwnd) {
@@ -1433,7 +1491,7 @@ public:
     int  GetClampCount() const { return m_clampCount.load(); }
 
     void ReapplyRegionIfReset(HWND trayHwnd) {
-        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd)) return;
+        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd) || IsTrayFaulted(trayHwnd)) return;
         RECT box{};
         int rgnType = GetWindowRgnBox(trayHwnd, &box);
         bool hasRgn = (rgnType != ERROR);
@@ -1532,17 +1590,87 @@ private:
         }
     }
 
+    void RefreshAnyTrayHiddenLocked() {
+        bool any = false;
+        for (const auto& kv : m_trayStates) {
+            if (kv.second.state == VisState::Hidden || kv.second.state == VisState::Hiding) {
+                any = true;
+                break;
+            }
+        }
+        g_anyTrayHidden.store(any, std::memory_order_release);
+    }
+
+    bool IsTrayFaulted(HWND trayHwnd) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_faultedTrays.find(trayHwnd) != m_faultedTrays.end();
+    }
+
+    void ClearTrayFaultCount(HWND trayHwnd) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_trayFaultCount.erase(trayHwnd);
+    }
+
+    void RecordTrayFault(HWND trayHwnd, const wchar_t* site, const wchar_t* detail) {
+        wchar_t msg[320]{};
+        _snwprintf_s(
+            msg, _TRUNCATE,
+            L"Tray HWND=0x%llX fault at %s: %s",
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(trayHwnd)),
+            site ? site : L"unknown",
+            detail ? detail : L"unknown");
+        LogDiagEvent(L"ERROR", L"TaskbarModule", msg);
+
+        bool isPrimary = (trayHwnd == FindWindowW(L"Shell_TrayWnd", nullptr));
+        bool isolateNow = false;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            int& count = m_trayFaultCount[trayHwnd];
+            count++;
+            if (!isPrimary && count >= 3 && m_faultedTrays.find(trayHwnd) == m_faultedTrays.end()) {
+                m_faultedTrays.insert(trayHwnd);
+                m_trayStates.erase(trayHwnd);
+                RefreshAnyTrayHiddenLocked();
+                isolateNow = true;
+            }
+        }
+        if (isolateNow) {
+            KillTimer(trayHwnd, kTimerRefreshRegion);
+            KillTimer(trayHwnd, kTimerKeepVisible);
+            KillTimer(trayHwnd, kTimerHoverCheck);
+            KillTimer(trayHwnd, kTimerHideFallback);
+            KillTimer(trayHwnd, kTimerInitialHide);
+            KillTimer(trayHwnd, kTimerSettleRefresh);
+            ClearWindowRegions(trayHwnd);
+            LogDiagEvent(L"WARN", L"TaskbarModule", L"Graceful fallback: isolated faulted tray HWND after 3 consecutive errors");
+        }
+    }
+
+    double GetDipHeightForTray(HWND trayHwnd) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_trayDipH.find(trayHwnd);
+        if (it != m_trayDipH.end() && it->second >= 32.0 && it->second <= 96.0) {
+            return it->second;
+        }
+        return 48.0;
+    }
+
+    void SetDipHeightForTray(HWND trayHwnd, double dipH) {
+        if (dipH < 32.0 || dipH > 96.0) return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_trayDipH[trayHwnd] = dipH;
+    }
+
     int GetNormalHeightForTray(HWND trayHwnd) const {
         UINT dpi = GetDpiForWindow(trayHwnd);
         double scale = dpi ? (dpi / 96.0) : 1.0;
-        double dipH = m_xamlTaskbarDipH.load(std::memory_order_relaxed);
-        if (dipH < 32.0 || dipH > 96.0) dipH = 48.0;
+        double dipH = GetDipHeightForTray(trayHwnd);
         int minH = MulDiv(40, dpi ? static_cast<int>(dpi) : 96, 96);
         return std::max<int>(minH, static_cast<int>(std::lround(dipH * scale)));
     }
 
     void ClampWindowPosChanging(HWND trayHwnd, WINDOWPOS* wp) {
-        if (!wp || !m_active.load()) return;
+        if (!wp || !m_active.load() || IsTrayFaulted(trayHwnd)) return;
         if (IsFullscreenCoveringTray(trayHwnd)) return;
 
         HMONITOR hMon = MonitorFromWindow(trayHwnd, MONITOR_DEFAULTTONEAREST);
@@ -1578,7 +1706,7 @@ private:
     }
 
     void EnsureTrayClampedVisible(HWND trayHwnd, bool ensureTopmost = false) {
-        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd)) return;
+        if (!m_active.load() || !trayHwnd || !IsWindow(trayHwnd) || IsTrayFaulted(trayHwnd)) return;
         if (IsFullscreenCoveringTray(trayHwnd)) return;
 
         bool expected = false;
@@ -1993,6 +2121,7 @@ private:
         int idx = 0;
         for (HWND h : trays) {
             if (idx >= kMaxMonEdges) break;
+            if (IsTrayFaulted(h)) continue;
             HMONITOR hMon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
@@ -2222,6 +2351,11 @@ private:
                 ctrl.OnKeepVisibleTimer(hwnd);
                 return 0;
             }
+            if (wParam == kTimerHealthConfirm) {
+                KillTimer(hwnd, kTimerHealthConfirm);
+                CircuitBreaker_MarkHealthy();
+                return 0;
+            }
             break;
 
         case WM_DISPLAYCHANGE:
@@ -2240,6 +2374,7 @@ private:
             break;
 
         case WM_NCDESTROY:
+            ctrl.OnTrayDestroyed(hwnd);
             RemoveWindowSubclass(hwnd, TraySubclassProc, kSubclassId);
             break;
         }
@@ -2304,18 +2439,50 @@ private:
         if (trays.empty()) return nullptr;
         if (trays.size() == 1) return trays[0];
 
+        std::unordered_set<HWND> assignedTrays;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (auto it = m_trackedRoots.begin(); it != m_trackedRoots.end();) {
+                if (!it->root.get()) {
+                    it = m_trackedRoots.erase(it);
+                    continue;
+                }
+                if (it->trayHwnd) assignedTrays.insert(it->trayHwnd);
+                ++it;
+            }
+        }
+
         double rw = root.ActualWidth();
+        double rootScale = 0.0;
+        try {
+            if (auto xr = root.XamlRoot()) {
+                rootScale = xr.RasterizationScale();
+            }
+        } catch (...) {}
+
+        bool hasSysTray = ContainsSystemTrayElement(root);
+        HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+
         HWND best = trays[0];
-        double bestDiff = 1e9;
+        double bestScore = 1e12;
         for (HWND h : trays) {
             RECT rc{};
             GetWindowRect(h, &rc);
             UINT dpi = GetDpiForWindow(h);
             double scale = dpi ? (dpi / 96.0) : 1.0;
             double logicalW = (rc.right - rc.left) / scale;
-            double diff = std::abs(logicalW - rw);
-            if (diff < bestDiff) {
-                bestDiff = diff;
+            double score = std::abs(logicalW - rw);
+            if (assignedTrays.find(h) != assignedTrays.end()) {
+                score += 10000.0;
+            }
+            if (rootScale > 0.1) {
+                score += std::abs(rootScale - scale) * 1000.0;
+            }
+            if (hasSysTray) {
+                score += (h == primary) ? -50.0 : 50.0;
+            }
+            if (score < bestScore) {
+                bestScore = score;
                 best = h;
             }
         }
@@ -2404,7 +2571,7 @@ private:
             if (name == L"TaskbarFrame" || typeName.find(L"TaskbarFrame") != std::wstring::npos) {
                 double ah = fe.ActualHeight();
                 if (ah >= 32.0 && ah <= 96.0) {
-                    m_xamlTaskbarDipH.store(ah, std::memory_order_relaxed);
+                    SetDipHeightForTray(trayHwnd, ah);
                 }
             }
 
@@ -2829,7 +2996,7 @@ private:
             }
         } catch (...) {}
 
-        double dipH = m_xamlTaskbarDipH.load(std::memory_order_relaxed);
+        double dipH = GetDipHeightForTray(trayHwnd);
         if (dipH < 32.0 || dipH > 96.0) dipH = static_cast<double>(trayH) / rootScale;
         double rootDipW = refVisual.ActualWidth();
         if (rootDipW < 100.0) rootDipW = static_cast<double>(trayW) / rootScale;
@@ -3018,7 +3185,7 @@ private:
         }
     }
 
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     bool m_initialized{false};
     std::atomic<bool> m_active{false};
     std::atomic<bool> m_inClamp{false};
@@ -3029,7 +3196,9 @@ private:
 
     bool m_appBarSaved{false};
     UINT m_origAppBarState{0};
-    std::atomic<double> m_xamlTaskbarDipH{48.0};
+    std::unordered_map<HWND, double> m_trayDipH;
+    std::unordered_map<HWND, int> m_trayFaultCount;
+    std::unordered_set<HWND> m_faultedTrays;
 
     bool m_eventsCreated{false};
     HANDLE m_evtAlive{nullptr};

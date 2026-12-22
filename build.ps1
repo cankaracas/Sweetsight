@@ -61,16 +61,16 @@ if errorlevel 1 exit /b 1
 echo [2/3] Sweetsight.dll (CFG-enabled, Taskbar + File Explorer) derleniyor...
 cl.exe /nologo /std:c++20 /O2 /Os /GL /MT /EHsc /guard:cf /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
     /LD /Fo"$objDir\\" /Fe"$dllOut" ^
-    "$srcDir\dll_main.cpp" "$srcDir\taskbar_module.cpp" "$srcDir\explorer_module.cpp" "$srcDir\explorer_xaml_tap.cpp" "$srcDir\iat_hook.cpp" ^
+    "$srcDir\dll_main.cpp" "$srcDir\diag_log.cpp" "$srcDir\taskbar_module.cpp" "$srcDir\explorer_module.cpp" "$srcDir\explorer_xaml_tap.cpp" "$srcDir\iat_hook.cpp" ^
     /link /LTCG /OPT:REF /OPT:ICF /GUARD:CF /DEF:"$srcDir\sweetsight.def" ^
-    user32.lib gdi32.lib dwmapi.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib uxtheme.lib psapi.lib runtimeobject.lib windowsapp.lib
+    advapi32.lib user32.lib gdi32.lib dwmapi.lib shell32.lib ole32.lib oleaut32.lib comctl32.lib uxtheme.lib psapi.lib runtimeobject.lib windowsapp.lib
 if errorlevel 1 exit /b 1
 
-echo [3/3] sweetsight_loader.exe derleniyor...
-cl.exe /nologo /std:c++20 /O2 /Os /GL /MT /EHsc /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
-    /Fo"$objDir\\" /Fe"$exeOut" "$srcDir\loader.cpp" ^
-    /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS ^
-    user32.lib gdi32.lib
+echo [3/3] sweetsight_loader.exe (CFG-enabled) derleniyor...
+cl.exe /nologo /std:c++20 /O2 /Os /GL /MT /EHsc /guard:cf /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
+    /Fo"$objDir\\" /Fe"$exeOut" "$srcDir\loader.cpp" "$srcDir\diag_log.cpp" ^
+    /link /LTCG /OPT:REF /OPT:ICF /GUARD:CF /SUBSYSTEM:WINDOWS ^
+    advapi32.lib user32.lib gdi32.lib
 if errorlevel 1 exit /b 1
 "@
 

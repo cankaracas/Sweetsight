@@ -6,6 +6,7 @@
 
 #include "explorer_xaml_tap.h"
 #include "common.h"
+#include "diag_log.h"
 
 #include <xamlom.h>
 #include <oleauto.h>
@@ -166,6 +167,7 @@ public:
 
     void InitializeFromSite(IUnknown* pSite) {
         if (!pSite) return;
+        if (CircuitBreaker_IsSafeMode() || CircuitBreaker_IsExplorerDisabled()) return;
         IVisualTreeService3* vtsToAdvise = nullptr;
         WinUI3TreeCallback* cbToAdvise = nullptr;
 
@@ -208,6 +210,11 @@ public:
                 CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                 HRESULT hr = vtsToAdvise->AdviseVisualTreeChange(cbToAdvise);
                 m_lastAdviseHr.store(hr, std::memory_order_release);
+                if (FAILED(hr)) {
+                    wchar_t buf[96]{};
+                    _snwprintf_s(buf, _TRUNCATE, L"AdviseVisualTreeChange failed hr=0x%08lX", static_cast<unsigned long>(hr));
+                    LogDiagEvent(L"WARN", L"ExplorerXamlTap", buf);
+                }
                 cbToAdvise->Release();
                 vtsToAdvise->Release();
                 CoUninitialize();
@@ -219,6 +226,7 @@ public:
     }
 
     void TryAttachWinUI3TapAsync() {
+        if (CircuitBreaker_IsSafeMode() || CircuitBreaker_IsExplorerDisabled()) return;
         if (m_attached.load(std::memory_order_acquire)) return;
         if (m_attaching.exchange(true, std::memory_order_acq_rel)) return;
 
@@ -254,6 +262,11 @@ public:
                 }
             }
             m_lastAttachHr.store(hr, std::memory_order_release);
+            if (FAILED(hr)) {
+                wchar_t buf[96]{};
+                _snwprintf_s(buf, _TRUNCATE, L"InitializeXamlDiagnosticsEx failed hr=0x%08lX", static_cast<unsigned long>(hr));
+                LogDiagEvent(L"WARN", L"ExplorerXamlTap", buf);
+            }
         }).detach();
     }
 
@@ -343,6 +356,12 @@ public:
             if (!e.name.empty()) out << L" #" << e.name;
             out << L" prop=" << e.prop << L" hr=0x" << std::hex << e.hr << std::dec << L"\n";
         }
+    }
+
+    void DisableOnFault(DWORD excCode, void* excAddr) {
+        m_active.store(false, std::memory_order_release);
+        CircuitBreaker_SetExplorerDisabled(L"WinUI3Tap_OnVisualTreeChange");
+        LogSehException(L"ExplorerXamlTap", L"OnVisualTreeChange", excCode, excAddr);
     }
 
     bool IsAttached() const { return m_attached.load(std::memory_order_acquire); }
@@ -561,11 +580,32 @@ private:
     std::vector<StyledDiagEntry> m_recentStyled;
 };
 
+static LONG CaptureTapSehInfo(EXCEPTION_POINTERS* ep, DWORD* outCode, void** outAddr) {
+    if (ep && ep->ExceptionRecord) {
+        *outCode = ep->ExceptionRecord->ExceptionCode;
+        *outAddr = ep->ExceptionRecord->ExceptionAddress;
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void InvokeVisualTreeChangeSafe(
+    ParentChildRelation relation,
+    VisualElement element,
+    VisualMutationType mutationType) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        ExplorerXamlTapImpl::Instance().OnVisualTreeChange(relation, element, mutationType);
+    } __except (CaptureTapSehInfo(GetExceptionInformation(), &excCode, &excAddr)) {
+        ExplorerXamlTapImpl::Instance().DisableOnFault(excCode, excAddr);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE WinUI3TreeCallback::OnVisualTreeChange(
     ParentChildRelation relation,
     VisualElement element,
     VisualMutationType mutationType) {
-    ExplorerXamlTapImpl::Instance().OnVisualTreeChange(relation, element, mutationType);
+    InvokeVisualTreeChangeSafe(relation, element, mutationType);
     return S_OK;
 }
 

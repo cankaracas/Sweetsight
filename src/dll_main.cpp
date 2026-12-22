@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "common.h"
+#include "diag_log.h"
 #include "taskbar_module.h"
 #include "explorer_module.h"
 #include "explorer_xaml_tap.h"
@@ -60,14 +61,28 @@ public:
         }
 
         if (pUnkSite) {
+            if (!IsSupportedWindows11()) {
+                LogDiagEvent(L"ERROR", L"DllMain", L"Unsupported Windows build; Sweetsight requires Windows 11 (Build >= 22000)");
+                return S_OK;
+            }
+            if (CircuitBreaker_IsSafeMode()) {
+                return S_OK;
+            }
             if (m_kind == TapKind::Taskbar) {
-                TaskbarController::Instance().InitializeFromSite(pUnkSite);
-                // Start File Explorer glass module asynchronously so Taskbar init has zero delay
-                std::thread([]() {
-                    Sleep(150);
-                    ExplorerController::Instance().Start();
-                }).detach();
+                if (!CircuitBreaker_IsTaskbarDisabled()) {
+                    TaskbarController::Instance().InitializeFromSite(pUnkSite);
+                }
+                if (!CircuitBreaker_IsExplorerDisabled()) {
+                    // Start File Explorer glass module asynchronously so Taskbar init has zero delay
+                    std::thread([]() {
+                        Sleep(150);
+                        ExplorerController::Instance().Start();
+                    }).detach();
+                }
             } else {
+                if (CircuitBreaker_IsExplorerDisabled()) {
+                    return S_OK;
+                }
                 ExplorerXamlTap::Instance().InitializeFromSite(pUnkSite);
                 std::thread([]() {
                     ExplorerController::Instance().Start();

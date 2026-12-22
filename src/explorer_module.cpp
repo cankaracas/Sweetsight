@@ -5,6 +5,7 @@
 #include "explorer_xaml_tap.h"
 #include "iat_hook.h"
 #include "common.h"
+#include "diag_log.h"
 
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -68,6 +69,16 @@ constexpr UINT kWmRestoreAll   = WM_APP + 0x412;
 std::atomic<bool> g_explorerActive{false};
 std::atomic<bool> g_isLightTheme{false};
 std::atomic<bool> g_hooksInstalled{false};
+std::atomic<bool> g_explorerFaulted{false};
+std::atomic<DWORD> g_explorerWorkerTid{0};
+
+enum class Ordinal74Status : int {
+    Untested = 0,
+    Passed   = 1,
+    Failed   = 2,
+};
+std::atomic<int> g_ordinal74Status{static_cast<int>(Ordinal74Status::Untested)};
+std::atomic<bool> g_usingSwcaFallback{false};
 
 SRWLOCK g_cabinetLock = SRWLOCK_INIT;
 HWND g_glassCabinets[kMaxGlassCabinets]{};
@@ -93,6 +104,41 @@ decltype(&DrawThemeTextEx)              g_origDrawThemeTextEx = nullptr;
 
 using FnGetThemeClass = HRESULT(WINAPI*)(HTHEME hTheme, LPWSTR pszClassName, int cchClassName);
 FnGetThemeClass g_pGetThemeClass = nullptr;
+
+LONG CaptureSehException(EXCEPTION_POINTERS* ep, DWORD* outCode, void** outAddr) {
+    if (ep && ep->ExceptionRecord) {
+        *outCode = ep->ExceptionRecord->ExceptionCode;
+        *outAddr = ep->ExceptionRecord->ExceptionAddress;
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+bool VerifyOrdinal74Safe(FnGetThemeClass fn, HTHEME hTheme, wchar_t* outBuf, int cch) {
+    if (!fn || !hTheme || !outBuf || cch <= 0) return false;
+    HRESULT hr = E_FAIL;
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        hr = fn(hTheme, outBuf, cch);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        LogSehException(L"ExplorerModule", L"GetThemeClass_SelfTest", excCode, excAddr);
+        return false;
+    }
+    return SUCCEEDED(hr);
+}
+
+void HandleExplorerHookFault(const wchar_t* hookName, DWORD excCode, void* excAddr) {
+    if (!g_explorerFaulted.exchange(true, std::memory_order_acq_rel)) {
+        g_explorerActive.store(false, std::memory_order_release);
+        LogSehException(L"ExplorerModule", hookName, excCode, excAddr);
+        CircuitBreaker_SetExplorerDisabled(hookName);
+        UninstallAllIatHooks();
+        g_hooksInstalled.store(false, std::memory_order_release);
+        if (DWORD tid = g_explorerWorkerTid.load(std::memory_order_acquire)) {
+            PostThreadMessageW(tid, kWmRestoreAll, 0, 0);
+        }
+    }
+}
 
 // Dark mode theme fill colors
 constexpr size_t kMaxThemeColors = 16;
@@ -539,19 +585,29 @@ void SetAccentBlurBehind(HWND hWnd, bool enable, bool isLight) {
         g_pSetWindowCompositionAttribute = reinterpret_cast<FnSetWindowCompositionAttribute>(
             GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
     }
-    if (!g_pSetWindowCompositionAttribute) return;
 
-    // AABBGGRR: Seamless Translucent Windows crisp glass balance (~15% dark / ~22% light)
-    // Dark:  alpha=0x26 (~15%), RGB(24, 24, 26) -> vibrant royal blue/behind-window reflection (matches reference)
-    // Light: alpha=0x38 (~22%), RGB(242, 246, 250) -> clean crisp frosted glass
-    SweetsightAccentPolicy policy{};
-    policy.AccentState = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
-    policy.AccentFlags = 0;
-    policy.GradientColor = isLight ? static_cast<int>(0x38FAF6F2) : static_cast<int>(0x261A1818);
-    policy.AnimationId = 0;
+    bool swcaOk = false;
+    if (g_pSetWindowCompositionAttribute) {
+        // AABBGGRR: Seamless Translucent Windows crisp glass balance (~15% dark / ~22% light)
+        // Dark:  alpha=0x26 (~15%), RGB(24, 24, 26) -> vibrant royal blue/behind-window reflection (matches reference)
+        // Light: alpha=0x38 (~22%), RGB(242, 246, 250) -> clean crisp frosted glass
+        SweetsightAccentPolicy policy{};
+        policy.AccentState = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
+        policy.AccentFlags = 0;
+        policy.GradientColor = isLight ? static_cast<int>(0x38FAF6F2) : static_cast<int>(0x261A1818);
+        policy.AnimationId = 0;
 
-    SweetsightWinCompAttrData data{19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy)};
-    g_pSetWindowCompositionAttribute(hWnd, &data);
+        SweetsightWinCompAttrData data{19 /*WCA_ACCENT_POLICY*/, &policy, sizeof(policy)};
+        swcaOk = (g_pSetWindowCompositionAttribute(hWnd, &data) != FALSE);
+    }
+
+    if (!swcaOk && g_origDwmSetWindowAttr) {
+        int transient = DWMSBT_TRANSIENTWINDOW;
+        g_origDwmSetWindowAttr(hWnd, DWMWA_SYSTEMBACKDROP_TYPE, &transient, sizeof(transient));
+        if (!g_usingSwcaFallback.exchange(true, std::memory_order_acq_rel)) {
+            LogDiagEvent(L"WARN", L"ExplorerModule", L"SetWindowCompositionAttribute unavailable; falling back to DWMSBT_TRANSIENTWINDOW");
+        }
+    }
 
     if (g_origDwmSetWindowAttr) {
         int cornerPref = 2; // DWMWCP_ROUND
@@ -561,7 +617,7 @@ void SetAccentBlurBehind(HWND hWnd, bool enable, bool isLight) {
     }
 }
 
-HRESULT WINAPI Hook_DwmExtendFrameIntoClientArea(HWND hWnd, const MARGINS* pMarInset) {
+HRESULT WINAPI Impl_DwmExtendFrameIntoClientArea(HWND hWnd, const MARGINS* pMarInset) {
     if (g_explorerActive.load(std::memory_order_relaxed) && IsGlassCabinet(hWnd)) {
         MARGINS fullGlass = {-1, -1, -1, -1};
         return g_origDwmExtendFrame(hWnd, &fullGlass);
@@ -569,7 +625,7 @@ HRESULT WINAPI Hook_DwmExtendFrameIntoClientArea(HWND hWnd, const MARGINS* pMarI
     return g_origDwmExtendFrame(hWnd, pMarInset);
 }
 
-HRESULT WINAPI Hook_DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, LPCVOID pvAttribute, DWORD cbAttribute) {
+HRESULT WINAPI Impl_DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, LPCVOID pvAttribute, DWORD cbAttribute) {
     if (g_explorerActive.load(std::memory_order_relaxed) && IsGlassCabinet(hwnd)) {
         if (dwAttribute == DWMWA_SYSTEMBACKDROP_TYPE) {
             int noneBackdrop = DWMSBT_NONE;
@@ -585,7 +641,7 @@ HRESULT WINAPI Hook_DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, LPCVOID 
     return g_origDwmSetWindowAttr(hwnd, dwAttribute, pvAttribute, cbAttribute);
 }
 
-HDC WINAPI Hook_BeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint) {
+HDC WINAPI Impl_BeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint) {
     bool pushed = false;
     if (g_explorerActive.load(std::memory_order_relaxed) &&
         g_glassCabinetCount.load(std::memory_order_relaxed) > 0 &&
@@ -600,12 +656,12 @@ HDC WINAPI Hook_BeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint) {
     return hdc;
 }
 
-BOOL WINAPI Hook_EndPaint(HWND hWnd, const PAINTSTRUCT* lpPaint) {
+BOOL WINAPI Impl_EndPaint(HWND hWnd, const PAINTSTRUCT* lpPaint) {
     PopPaintingWnd(hWnd);
     return g_origEndPaint(hWnd, lpPaint);
 }
 
-HDC WINAPI Hook_CreateCompatibleDC(HDC hdc) {
+HDC WINAPI Impl_CreateCompatibleDC(HDC hdc) {
     if (g_inAlphaText) return g_origCreateCompatibleDC(hdc);
     HDC memDC = g_origCreateCompatibleDC(hdc);
     if (memDC &&
@@ -622,7 +678,7 @@ HDC WINAPI Hook_CreateCompatibleDC(HDC hdc) {
     return memDC;
 }
 
-BOOL WINAPI Hook_DeleteDC(HDC hdc) {
+BOOL WINAPI Impl_DeleteDC(HDC hdc) {
     for (size_t i = 0; i < g_doubleBufferDCCount; ++i) {
         if (g_doubleBufferDCs[i].hdc == hdc) {
             g_doubleBufferDCs[i] = g_doubleBufferDCs[--g_doubleBufferDCCount];
@@ -632,7 +688,7 @@ BOOL WINAPI Hook_DeleteDC(HDC hdc) {
     return g_origDeleteDC(hdc);
 }
 
-int WINAPI Hook_FillRect(HDC hDC, const RECT* lprc, HBRUSH hbr) {
+int WINAPI Impl_FillRect(HDC hDC, const RECT* lprc, HBRUSH hbr) {
     if (g_inAlphaText) return g_origFillRect(hDC, lprc, hbr);
     HWND hwnd = GetGlassDCWnd(hDC);
     if (!hwnd || !lprc) {
@@ -652,7 +708,7 @@ int WINAPI Hook_FillRect(HDC hDC, const RECT* lprc, HBRUSH hbr) {
     return g_origFillRect(hDC, lprc, hbr);
 }
 
-BOOL WINAPI Hook_PatBlt(HDC hdc, int x, int y, int w, int h, DWORD rop) {
+BOOL WINAPI Impl_PatBlt(HDC hdc, int x, int y, int w, int h, DWORD rop) {
     if (g_inAlphaText) return g_origPatBlt(hdc, x, y, w, h, rop);
     HWND hwnd = (rop == PATCOPY) ? GetGlassDCWnd(hdc) : nullptr;
     if (!hwnd) {
@@ -676,7 +732,7 @@ BOOL WINAPI Hook_PatBlt(HDC hdc, int x, int y, int w, int h, DWORD rop) {
     return g_origPatBlt(hdc, x, y, w, h, rop);
 }
 
-BOOL WINAPI Hook_ExtTextOutW(
+BOOL WINAPI Impl_ExtTextOutW(
     HDC hdc, int x, int y, UINT options, const RECT* lprect,
     LPCWSTR lpString, UINT c, const INT* lpDx) {
 
@@ -714,7 +770,7 @@ BOOL WINAPI Hook_ExtTextOutW(
             }
         } else {
             HBRUSH br = CreateSolidBrush(bk);
-            Hook_FillRect(hdc, lprect, br);
+            Impl_FillRect(hdc, lprect, br);
             DeleteObject(br);
         }
     }
@@ -772,7 +828,7 @@ BOOL WINAPI Hook_ExtTextOutW(
     return ok;
 }
 
-int WINAPI Hook_DrawTextW(HDC hdc, LPCWSTR lpchText, int cchText, LPRECT lprc, UINT format) {
+int WINAPI Impl_DrawTextW(HDC hdc, LPCWSTR lpchText, int cchText, LPRECT lprc, UINT format) {
     if (g_inAlphaText || !lpchText || !lprc || (format & DT_CALCRECT) || !GetGlassDCWnd(hdc)) {
         return g_origDrawTextW(hdc, lpchText, cchText, lprc, format);
     }
@@ -860,10 +916,15 @@ void FillRectWithAlpha(HDC hdc, LPCRECT pRect, COLORREF color, BYTE alpha) {
 }
 
 bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCRECT pRect, LPCRECT pClipRect) {
-    if (!g_pGetThemeClass || !pRect || !GetGlassDCWnd(hdc)) return false;
+    HWND glassWnd = pRect ? GetGlassDCWnd(hdc) : nullptr;
+    if (!g_pGetThemeClass || !glassWnd) return false;
 
     wchar_t themeClass[64]{};
     if (FAILED(g_pGetThemeClass(hTheme, themeClass, ARRAYSIZE(themeClass)))) return false;
+
+    UINT dpi = GetDpiForWindow(glassWnd);
+    if (!dpi) dpi = 96;
+    auto scalePx = [dpi](int v) -> int { return std::max<int>(1, MulDiv(v, static_cast<int>(dpi), 96)); };
 
     bool light = g_isLightTheme.load(std::memory_order_relaxed);
     auto clearWithClip = [&](auto&& drawFn) {
@@ -877,7 +938,7 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
         if (saved) RestoreDC(hdc, saved);
     };
 
-    // 1. PreviewPane: transparent background + 1px whisper-thin glass hairline separator
+    // 1. PreviewPane: transparent background + DPI-scaled whisper-thin glass hairline separator
     if (_wcsicmp(themeClass, L"PreviewPane") == 0) {
         if (iPartId == 1) {
             clearWithClip([]() {});
@@ -887,13 +948,14 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
             clearWithClip([&]() {
                 int w = pRect->right - pRect->left;
                 int h = pRect->bottom - pRect->top;
+                int lw = scalePx(1);
                 RECT lineRc = *pRect;
                 if (w <= h) {
                     int cx = pRect->left + w / 2;
-                    lineRc = {cx, pRect->top, cx + 1, pRect->bottom};
+                    lineRc = {cx, pRect->top, cx + lw, pRect->bottom};
                 } else {
                     int cy = pRect->top + h / 2;
-                    lineRc = {pRect->left, cy, pRect->right, cy + 1};
+                    lineRc = {pRect->left, cy, pRect->right, cy + lw};
                 }
                 FillRectWithAlpha(hdc, &lineRc, light ? RGB(0, 0, 0) : RGB(255, 255, 255), 32);
             });
@@ -924,7 +986,7 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
         return false;
     }
 
-    // 3. ScrollBar: transparent track/arrows + sleek translucent thumb pill
+    // 3. ScrollBar: transparent track/arrows + DPI-scaled sleek translucent thumb pill
     if (_wcsicmp(themeClass, L"ScrollBar") == 0) {
         if (iPartId == 1 /*ARROWBTN*/ || iPartId == 4 || iPartId == 5 || iPartId == 6 || iPartId == 7 || iPartId == 10) {
             clearWithClip([]() {});
@@ -933,12 +995,13 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
         if (iPartId == 2 /*THUMBBTNHORZ*/ || iPartId == 3 /*THUMBBTNVERT*/) {
             clearWithClip([&]() {
                 RECT tr = *pRect;
-                if (iPartId == 3 && (tr.right - tr.left) > 8) {
-                    tr.left += 4;
-                    tr.right -= 4;
-                } else if (iPartId == 2 && (tr.bottom - tr.top) > 8) {
-                    tr.top += 4;
-                    tr.bottom -= 4;
+                int inset = scalePx(4);
+                if (iPartId == 3 && (tr.right - tr.left) > inset * 2) {
+                    tr.left += inset;
+                    tr.right -= inset;
+                } else if (iPartId == 2 && (tr.bottom - tr.top) > inset * 2) {
+                    tr.top += inset;
+                    tr.bottom -= inset;
                 }
                 bool hot = (iStateId == 2 || iStateId == 3);
                 FillRectWithAlpha(
@@ -951,7 +1014,7 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
         return false;
     }
 
-    // 4. TreeView (navigation sidebar): eliminate grey group boxes + translucent selection w/ accent pill
+    // 4. TreeView (navigation sidebar): eliminate grey group boxes + DPI-scaled accent pill
     if (_wcsicmp(themeClass, L"TreeView") == 0) {
         if (iPartId == 0) {
             clearWithClip([]() {});
@@ -971,8 +1034,10 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
                     isHot ? 46 : 34);
                 if (isSelected) {
                     int h = pRect->bottom - pRect->top;
-                    int py = std::min<int>(6, h / 4);
-                    RECT pill = {pRect->left + 1, pRect->top + py, pRect->left + 4, pRect->bottom - py};
+                    int py = std::min<int>(scalePx(6), h / 4);
+                    int padX = scalePx(1);
+                    int pillW = scalePx(3);
+                    RECT pill = {pRect->left + padX, pRect->top + py, pRect->left + padX + pillW, pRect->bottom - py};
                     FillRectWithAlpha(hdc, &pill, RGB(102, 206, 255), 235);
                 }
             });
@@ -981,7 +1046,7 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
         return false;
     }
 
-    // 5. ItemsView / ListView: transparent background + sleek translucent selection card w/ 1px accent outline
+    // 5. ItemsView / ListView: transparent background + DPI-scaled selection card w/ accent outline
     if (_wcsicmp(themeClass, L"ItemsView") == 0 || _wcsicmp(themeClass, L"ListView") == 0) {
         if (iPartId == 0) {
             clearWithClip([]() {});
@@ -999,13 +1064,14 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
                     hdc, pRect,
                     light ? RGB(0, 0, 0) : RGB(190, 215, 255),
                     isHot ? 40 : 32);
-                if (isSelected && (pRect->right - pRect->left) > 4 && (pRect->bottom - pRect->top) > 4) {
+                int bw = scalePx(1);
+                if (isSelected && (pRect->right - pRect->left) > bw * 4 && (pRect->bottom - pRect->top) > bw * 4) {
                     COLORREF edgeClr = RGB(130, 200, 255);
                     BYTE edgeAlpha = 195;
-                    RECT top    = {pRect->left, pRect->top, pRect->right, pRect->top + 1};
-                    RECT bottom = {pRect->left, pRect->bottom - 1, pRect->right, pRect->bottom};
-                    RECT left   = {pRect->left, pRect->top + 1, pRect->left + 1, pRect->bottom - 1};
-                    RECT right  = {pRect->right - 1, pRect->top + 1, pRect->right, pRect->bottom - 1};
+                    RECT top    = {pRect->left, pRect->top, pRect->right, pRect->top + bw};
+                    RECT bottom = {pRect->left, pRect->bottom - bw, pRect->right, pRect->bottom};
+                    RECT left   = {pRect->left, pRect->top + bw, pRect->left + bw, pRect->bottom - bw};
+                    RECT right  = {pRect->right - bw, pRect->top + bw, pRect->right, pRect->bottom - bw};
                     FillRectWithAlpha(hdc, &top, edgeClr, edgeAlpha);
                     FillRectWithAlpha(hdc, &bottom, edgeClr, edgeAlpha);
                     FillRectWithAlpha(hdc, &left, edgeClr, edgeAlpha);
@@ -1037,7 +1103,7 @@ bool TryClearThemeBackground(HTHEME hTheme, HDC hdc, int iPartId, int iStateId, 
     return true;
 }
 
-HRESULT WINAPI Hook_DrawThemeBackground(
+HRESULT WINAPI Impl_DrawThemeBackground(
     HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCRECT pRect, LPCRECT pClipRect) {
     if (!g_inAlphaText && TryClearThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect)) {
         return S_OK;
@@ -1045,7 +1111,7 @@ HRESULT WINAPI Hook_DrawThemeBackground(
     return g_origDrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
 }
 
-HRESULT WINAPI Hook_DrawThemeBackgroundEx(
+HRESULT WINAPI Impl_DrawThemeBackgroundEx(
     HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCRECT pRect, const DTBGOPTS* pOptions) {
     LPCRECT pClip = (pOptions && (pOptions->dwFlags & DTBG_CLIPRECT)) ? &pOptions->rcClip : nullptr;
     if (!g_inAlphaText && TryClearThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClip)) {
@@ -1054,7 +1120,7 @@ HRESULT WINAPI Hook_DrawThemeBackgroundEx(
     return g_origDrawThemeBackgroundEx(hTheme, hdc, iPartId, iStateId, pRect, pOptions);
 }
 
-HRESULT WINAPI Hook_DrawThemeTextEx(
+HRESULT WINAPI Impl_DrawThemeTextEx(
     HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCWSTR pszText,
     int cchText, DWORD dwTextFlags, LPRECT pRect, const DTTOPTS* pOptions) {
 
@@ -1093,6 +1159,157 @@ HRESULT WINAPI Hook_DrawThemeTextEx(
     return hr;
 }
 
+// ---------------- Thin POD-only SEH Wrappers (MSVC /EHsc safe) ----------------
+
+HRESULT WINAPI Hook_DwmExtendFrameIntoClientArea(HWND hWnd, const MARGINS* pMarInset) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DwmExtendFrameIntoClientArea(hWnd, pMarInset);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DwmExtendFrameIntoClientArea", excCode, excAddr);
+        return g_origDwmExtendFrame ? g_origDwmExtendFrame(hWnd, pMarInset) : E_FAIL;
+    }
+}
+
+HRESULT WINAPI Hook_DwmSetWindowAttribute(HWND hwnd, DWORD dwAttribute, LPCVOID pvAttribute, DWORD cbAttribute) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DwmSetWindowAttribute(hwnd, dwAttribute, pvAttribute, cbAttribute);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DwmSetWindowAttribute", excCode, excAddr);
+        return g_origDwmSetWindowAttr ? g_origDwmSetWindowAttr(hwnd, dwAttribute, pvAttribute, cbAttribute) : E_FAIL;
+    }
+}
+
+HDC WINAPI Hook_BeginPaint(HWND hWnd, LPPAINTSTRUCT lpPaint) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_BeginPaint(hWnd, lpPaint);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_BeginPaint", excCode, excAddr);
+        return g_origBeginPaint ? g_origBeginPaint(hWnd, lpPaint) : nullptr;
+    }
+}
+
+BOOL WINAPI Hook_EndPaint(HWND hWnd, const PAINTSTRUCT* lpPaint) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_EndPaint(hWnd, lpPaint);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_EndPaint", excCode, excAddr);
+        return g_origEndPaint ? g_origEndPaint(hWnd, lpPaint) : FALSE;
+    }
+}
+
+HDC WINAPI Hook_CreateCompatibleDC(HDC hdc) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_CreateCompatibleDC(hdc);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_CreateCompatibleDC", excCode, excAddr);
+        return g_origCreateCompatibleDC ? g_origCreateCompatibleDC(hdc) : nullptr;
+    }
+}
+
+BOOL WINAPI Hook_DeleteDC(HDC hdc) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DeleteDC(hdc);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DeleteDC", excCode, excAddr);
+        return g_origDeleteDC ? g_origDeleteDC(hdc) : FALSE;
+    }
+}
+
+int WINAPI Hook_FillRect(HDC hDC, const RECT* lprc, HBRUSH hbr) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_FillRect(hDC, lprc, hbr);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_FillRect", excCode, excAddr);
+        return g_origFillRect ? g_origFillRect(hDC, lprc, hbr) : 0;
+    }
+}
+
+BOOL WINAPI Hook_PatBlt(HDC hdc, int x, int y, int w, int h, DWORD rop) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_PatBlt(hdc, x, y, w, h, rop);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_PatBlt", excCode, excAddr);
+        return g_origPatBlt ? g_origPatBlt(hdc, x, y, w, h, rop) : FALSE;
+    }
+}
+
+BOOL WINAPI Hook_ExtTextOutW(
+    HDC hdc, int x, int y, UINT options, const RECT* lprect,
+    LPCWSTR lpString, UINT c, const INT* lpDx) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_ExtTextOutW(hdc, x, y, options, lprect, lpString, c, lpDx);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_ExtTextOutW", excCode, excAddr);
+        return g_origExtTextOutW ? g_origExtTextOutW(hdc, x, y, options, lprect, lpString, c, lpDx) : FALSE;
+    }
+}
+
+int WINAPI Hook_DrawTextW(HDC hdc, LPCWSTR lpchText, int cchText, LPRECT lprc, UINT format) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DrawTextW(hdc, lpchText, cchText, lprc, format);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DrawTextW", excCode, excAddr);
+        return g_origDrawTextW ? g_origDrawTextW(hdc, lpchText, cchText, lprc, format) : 0;
+    }
+}
+
+HRESULT WINAPI Hook_DrawThemeBackground(
+    HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCRECT pRect, LPCRECT pClipRect) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DrawThemeBackground", excCode, excAddr);
+        return g_origDrawThemeBackground ? g_origDrawThemeBackground(hTheme, hdc, iPartId, iStateId, pRect, pClipRect) : E_FAIL;
+    }
+}
+
+HRESULT WINAPI Hook_DrawThemeBackgroundEx(
+    HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCRECT pRect, const DTBGOPTS* pOptions) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DrawThemeBackgroundEx(hTheme, hdc, iPartId, iStateId, pRect, pOptions);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DrawThemeBackgroundEx", excCode, excAddr);
+        return g_origDrawThemeBackgroundEx ? g_origDrawThemeBackgroundEx(hTheme, hdc, iPartId, iStateId, pRect, pOptions) : E_FAIL;
+    }
+}
+
+HRESULT WINAPI Hook_DrawThemeTextEx(
+    HTHEME hTheme, HDC hdc, int iPartId, int iStateId, LPCWSTR pszText,
+    int cchText, DWORD dwTextFlags, LPRECT pRect, const DTTOPTS* pOptions) {
+    DWORD excCode = 0;
+    void* excAddr = nullptr;
+    __try {
+        return Impl_DrawThemeTextEx(hTheme, hdc, iPartId, iStateId, pszText, cchText, dwTextFlags, pRect, pOptions);
+    } __except (CaptureSehException(GetExceptionInformation(), &excCode, &excAddr)) {
+        HandleExplorerHookFault(L"Hook_DrawThemeTextEx", excCode, excAddr);
+        return g_origDrawThemeTextEx ? g_origDrawThemeTextEx(hTheme, hdc, iPartId, iStateId, pszText, cchText, dwTextFlags, pRect, pOptions) : E_FAIL;
+    }
+}
+
 void EnsureHooksInstalled() {
     if (!g_origDwmExtendFrame) {
         HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
@@ -1123,6 +1340,32 @@ void EnsureHooksInstalled() {
             g_origDrawThemeBackgroundEx = reinterpret_cast<decltype(g_origDrawThemeBackgroundEx)>(GetProcAddress(uxt, "DrawThemeBackgroundEx"));
             g_origDrawThemeTextEx       = reinterpret_cast<decltype(g_origDrawThemeTextEx)>(GetProcAddress(uxt, "DrawThemeTextEx"));
             g_pGetThemeClass            = reinterpret_cast<FnGetThemeClass>(GetProcAddress(uxt, MAKEINTRESOURCEA(74)));
+        }
+
+        // PDB-free live self-test for uxtheme.dll ordinal 74 (GetThemeClass)
+        if (g_ordinal74Status.load(std::memory_order_relaxed) == static_cast<int>(Ordinal74Status::Untested)) {
+            bool ok = false;
+            if (g_pGetThemeClass) {
+                const wchar_t* testClasses[] = {L"Header", L"TreeView"};
+                for (const wchar_t* cls : testClasses) {
+                    HTHEME ht = OpenThemeData(nullptr, cls);
+                    if (!ht) continue;
+                    wchar_t outCls[64]{};
+                    if (VerifyOrdinal74Safe(g_pGetThemeClass, ht, outCls, ARRAYSIZE(outCls)) &&
+                        wcsstr(outCls, cls) != nullptr) {
+                        ok = true;
+                    }
+                    CloseThemeData(ht);
+                    break;
+                }
+            }
+            if (ok) {
+                g_ordinal74Status.store(static_cast<int>(Ordinal74Status::Passed), std::memory_order_release);
+            } else {
+                g_pGetThemeClass = nullptr;
+                g_ordinal74Status.store(static_cast<int>(Ordinal74Status::Failed), std::memory_order_release);
+                LogDiagEvent(L"WARN", L"ExplorerModule", L"uxtheme ordinal 74 self-test failed; custom theme clearing disabled safely");
+            }
         }
     }
 
@@ -1308,6 +1551,9 @@ public:
 
     void Start() {
         try {
+            if (CircuitBreaker_IsSafeMode() || CircuitBreaker_IsExplorerDisabled() || g_explorerFaulted.load(std::memory_order_acquire)) {
+                return;
+            }
             InitAlphaLuts();
             CreateAlphaBrush();
             g_explorerActive.store(true, std::memory_order_release);
@@ -1358,10 +1604,16 @@ public:
     }
 
     void AppendSelfDump(std::wofstream& out) {
+        int ordStatus = g_ordinal74Status.load(std::memory_order_relaxed);
+        const wchar_t* ordStr = (ordStatus == static_cast<int>(Ordinal74Status::Passed)) ? L"PASS" :
+                                (ordStatus == static_cast<int>(Ordinal74Status::Failed)) ? L"FAIL" : L"UNTESTED";
         out << L"\n=== Sweetsight File Explorer Diagnostics (PID=" << GetCurrentProcessId() << L") ===\n";
         out << L"ExplorerActive=" << (g_explorerActive.load() ? 1 : 0)
+            << L" ExplorerDisabled=" << (CircuitBreaker_IsExplorerDisabled() ? 1 : 0)
             << L" LightTheme=" << (g_isLightTheme.load() ? 1 : 0)
             << L" GlassCabinets=" << g_glassCabinetCount.load()
+            << L" Ordinal74SelfTest=" << ordStr
+            << L" BackdropMode=" << (g_usingSwcaFallback.load() ? L"DWMSBT_Fallback" : L"SWCA_Acrylic")
             << L" IatHooksInstalled=" << (g_hooksInstalled.load() ? 1 : 0)
             << L" IatPatchedModules=" << GetPatchedIatModuleCount()
             << L" IatPatchedSlots=" << GetPatchedIatSlotCount()
@@ -1521,7 +1773,9 @@ private:
 
     void WorkerThreadMain() {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        m_threadId.store(GetCurrentThreadId(), std::memory_order_release);
+        DWORD tid = GetCurrentThreadId();
+        m_threadId.store(tid, std::memory_order_release);
+        g_explorerWorkerTid.store(tid, std::memory_order_release);
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -1569,6 +1823,8 @@ private:
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (msg.message == kWmRefreshAll) {
                 applyExisting();
+            } else if (msg.message == kWmRestoreAll) {
+                Restore();
             } else if (msg.message == kWmApplyCabinet && msg.hwnd) {
                 ApplyBackdropToCabinet(msg.hwnd);
             }
