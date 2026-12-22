@@ -1370,13 +1370,15 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             m_lastGroups.erase(trayHwnd);
             m_appliedRgnBoxes.erase(trayHwnd);
-            m_trayDipH.erase(trayHwnd);
             m_lastCenterPillSig.erase(trayHwnd);
             m_trayPillStyled.erase(trayHwnd);
             m_trayToTrayPill.erase(trayHwnd);
             m_faultedTrays.erase(trayHwnd);
             m_trayFaultCount.erase(trayHwnd);
         }
+        AcquireSRWLockExclusive(&m_dipLock);
+        m_trayDipH.erase(trayHwnd);
+        ReleaseSRWLockExclusive(&m_dipLock);
         ClearWindowRegions(trayHwnd);
         BootstrapSubclassAllTrays();
         UpdatePrimaryMonitorCache(trayHwnd);
@@ -1391,7 +1393,6 @@ public:
             m_trayStates.erase(trayHwnd);
             m_lastGroups.erase(trayHwnd);
             m_appliedRgnBoxes.erase(trayHwnd);
-            m_trayDipH.erase(trayHwnd);
             m_trayToCenterPill.erase(trayHwnd);
             m_trayToTrayPill.erase(trayHwnd);
             m_lastCenterPillSig.erase(trayHwnd);
@@ -1404,6 +1405,9 @@ public:
             }
             RefreshAnyTrayHiddenLocked();
         }
+        AcquireSRWLockExclusive(&m_dipLock);
+        m_trayDipH.erase(trayHwnd);
+        ReleaseSRWLockExclusive(&m_dipLock);
         UpdatePrimaryMonitorCache(nullptr);
     }
 
@@ -1647,18 +1651,21 @@ private:
     }
 
     double GetDipHeightForTray(HWND trayHwnd) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        AcquireSRWLockShared(&m_dipLock);
+        double dip = 48.0;
         auto it = m_trayDipH.find(trayHwnd);
         if (it != m_trayDipH.end() && it->second >= 32.0 && it->second <= 96.0) {
-            return it->second;
+            dip = it->second;
         }
-        return 48.0;
+        ReleaseSRWLockShared(&m_dipLock);
+        return dip;
     }
 
     void SetDipHeightForTray(HWND trayHwnd, double dipH) {
         if (dipH < 32.0 || dipH > 96.0) return;
-        std::lock_guard<std::mutex> lock(m_mutex);
+        AcquireSRWLockExclusive(&m_dipLock);
         m_trayDipH[trayHwnd] = dipH;
+        ReleaseSRWLockExclusive(&m_dipLock);
     }
 
     int GetNormalHeightForTray(HWND trayHwnd) const {
@@ -3186,6 +3193,7 @@ private:
     }
 
     mutable std::mutex m_mutex;
+    mutable SRWLOCK m_dipLock = SRWLOCK_INIT;
     bool m_initialized{false};
     std::atomic<bool> m_active{false};
     std::atomic<bool> m_inClamp{false};

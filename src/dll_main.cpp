@@ -56,6 +56,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override {
         m_site.Release();
+        if (m_kind == TapKind::Explorer && !pUnkSite && m_explorerSessionId != 0) {
+            ExplorerXamlTap::Instance().DetachSession(m_explorerSessionId);
+            m_explorerSessionId = 0;
+        }
         if (pUnkSite) {
             pUnkSite->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&m_site));
         }
@@ -83,7 +87,7 @@ public:
                 if (CircuitBreaker_IsExplorerDisabled()) {
                     return S_OK;
                 }
-                ExplorerXamlTap::Instance().InitializeFromSite(pUnkSite);
+                m_explorerSessionId = ExplorerXamlTap::Instance().InitializeFromSite(pUnkSite);
                 std::thread([]() {
                     ExplorerController::Instance().Start();
                 }).detach();
@@ -103,6 +107,7 @@ public:
 
 private:
     TapKind m_kind;
+    uint64_t m_explorerSessionId{0};
     std::atomic<LONG> m_refs{1};
 
     struct SimpleComPtr {
@@ -170,6 +175,7 @@ public:
 
 private:
     TapKind m_kind;
+    uint64_t m_explorerSessionId{0};
     std::atomic<LONG> m_refs{1};
 };
 

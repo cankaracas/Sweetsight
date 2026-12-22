@@ -1419,10 +1419,11 @@ void ApplyBackdropToCabinet(HWND hwnd) {
         SetAccentBlurBehind(hwnd, true, isLight);
         SetTreeViewsBkColor(hwnd, false, isLight);
 
-        // One-shot settle reapply after WinUI 3 finishes initial window activation
+        // Two-stage one-shot settle reapply after WinUI 3 finishes initial activation & island creation
         std::thread([hwnd, isLight]() {
             Sleep(350);
-            if (g_explorerActive.load(std::memory_order_acquire) && IsGlassCabinet(hwnd) && IsWindow(hwnd)) {
+            if (!g_explorerActive.load(std::memory_order_acquire) || !IsWindow(hwnd)) return;
+            if (IsGlassCabinet(hwnd)) {
                 if (g_origDwmSetWindowAttr && g_origDwmExtendFrame) {
                     MARGINS fg = {-1, -1, -1, -1};
                     g_origDwmExtendFrame(hwnd, &fg);
@@ -1431,6 +1432,11 @@ void ApplyBackdropToCabinet(HWND hwnd) {
                     SetAccentBlurBehind(hwnd, true, isLight);
                 }
                 SetTreeViewsBkColor(hwnd, false, isLight);
+                ExplorerXamlTap::Instance().TryAttachWinUI3TapAsync();
+            }
+            Sleep(700);
+            if (g_explorerActive.load(std::memory_order_acquire) && IsWindow(hwnd)) {
+                ExplorerXamlTap::Instance().TryAttachWinUI3TapAsync();
             }
         }).detach();
     }
@@ -1526,6 +1532,25 @@ void EnumerateSessionCabinets(std::vector<std::pair<HWND, DWORD>>& out) {
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
+}
+
+bool IsExplorerXamlBridgeWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) == 0) return false;
+    return _wcsicmp(cls, L"Microsoft.UI.Content.DesktopChildSiteBridge") == 0 ||
+           _wcsicmp(cls, L"FileExplorer_FolderViewIsland") == 0;
+}
+
+HWND FindExplorerIpcForPid(DWORD targetPid) {
+    if (!targetPid) return nullptr;
+    HWND prev = nullptr;
+    while ((prev = FindWindowExW(HWND_MESSAGE, prev, kExplorerIpcClass, nullptr)) != nullptr) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(prev, &pid);
+        if (pid == targetPid) return prev;
+    }
+    return nullptr;
 }
 
 void ForwardCommandToOtherExplorerPids(SweetsightCmd cmd) {
@@ -1659,11 +1684,21 @@ public:
 private:
     ExplorerControllerImpl() = default;
 
-    void InjectIntoExplorerProcessAsync(DWORD targetPid) {
+    void NotifyOrInjectExplorerProcessAsync(DWORD targetPid) {
         if (!targetPid || targetPid == GetCurrentProcessId()) return;
+
+        // If target explorer.exe already hosts Sweetsight, trigger a local refresh & endpoint scan!
+        if (HWND ipc = FindExplorerIpcForPid(targetPid)) {
+            if (g_cmdMsg) {
+                PostMessageW(ipc, g_cmdMsg, static_cast<WPARAM>(SS_CMD_REFRESH), 0);
+            }
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lock(m_injectMutex);
-            if (m_injectedPids.find(targetPid) != m_injectedPids.end()) return;
+            // If no IPC window exists yet, allow re-injecting in case a prior PID died & was recycled
+            m_injectedPids.erase(targetPid);
             if (!IsExplorerProcessPid(targetPid)) return;
             m_injectedPids.insert(targetPid);
         }
@@ -1705,10 +1740,17 @@ private:
 
             HRESULT hr = E_FAIL;
             for (int retry = 0; retry < 10; ++retry) {
+                if (FindExplorerIpcForPid(targetPid)) {
+                    hr = S_OK;
+                    break;
+                }
                 for (int i = 1; i <= 128; ++i) {
                     std::wstring ep = L"WinUIVisualDiagConnection" + std::to_wstring(i);
                     hr = s_fnInit(ep.c_str(), targetPid, L"", selfDll, CLSID_SweetsightExplorerTap, L"");
-                    if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                        continue;
+                    }
+                    if (SUCCEEDED(hr)) {
                         break;
                     }
                 }
@@ -1760,13 +1802,31 @@ private:
         }
 
         if (event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW) {
-            if (!IsCabinetWClassWindow(hwnd)) return;
-            DWORD pid = 0;
-            GetWindowThreadProcessId(hwnd, &pid);
-            if (pid == GetCurrentProcessId()) {
-                ApplyBackdropToCabinet(hwnd);
-            } else if (pid != 0) {
-                ExplorerControllerImpl::Instance().InjectIntoExplorerProcessAsync(pid);
+            if (IsCabinetWClassWindow(hwnd)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(hwnd, &pid);
+                if (pid == GetCurrentProcessId()) {
+                    ApplyBackdropToCabinet(hwnd);
+                } else if (pid != 0) {
+                    ExplorerControllerImpl::Instance().NotifyOrInjectExplorerProcessAsync(pid);
+                }
+                return;
+            }
+            if (IsExplorerXamlBridgeWindow(hwnd)) {
+                HWND root = GetAncestor(hwnd, GA_ROOT);
+                if (root && IsCabinetWClassWindow(root)) {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(root, &pid);
+                    if (pid == GetCurrentProcessId()) {
+                        if (!IsGlassCabinet(root)) {
+                            ApplyBackdropToCabinet(root);
+                        } else {
+                            ExplorerXamlTap::Instance().TryAttachWinUI3TapAsync();
+                        }
+                    } else if (pid != 0) {
+                        ExplorerControllerImpl::Instance().NotifyOrInjectExplorerProcessAsync(pid);
+                    }
+                }
             }
         }
     }
@@ -1812,9 +1872,10 @@ private:
                 if (item.second == selfPid) {
                     ApplyBackdropToCabinet(item.first);
                 } else if (item.second != 0) {
-                    InjectIntoExplorerProcessAsync(item.second);
+                    NotifyOrInjectExplorerProcessAsync(item.second);
                 }
             }
+            ExplorerXamlTap::Instance().TryAttachWinUI3TapAsync();
         };
 
         applyExisting();

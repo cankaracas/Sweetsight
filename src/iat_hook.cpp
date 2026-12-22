@@ -15,7 +15,7 @@ struct PatchedSlot {
 };
 
 SRWLOCK g_iatLock = SRWLOCK_INIT;
-std::unordered_set<HMODULE> g_patchedModules;
+std::unordered_set<HMODULE> g_importPatchedModules;
 std::vector<PatchedSlot> g_patchedSlots;
 
 bool IsTargetExplorerModuleName(const wchar_t* fullPath) {
@@ -149,7 +149,7 @@ bool PatchDelayImportDirectory(HMODULE mod, BYTE* base, const IMAGE_NT_HEADERS* 
 }
 
 void PatchSingleModuleLocked(HMODULE mod, const std::vector<IatHookSpec>& specs) {
-    if (!mod || g_patchedModules.find(mod) != g_patchedModules.end()) return;
+    if (!mod) return;
 
     auto* base = reinterpret_cast<BYTE*>(mod);
     auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
@@ -158,9 +158,12 @@ void PatchSingleModuleLocked(HMODULE mod, const std::vector<IatHookSpec>& specs)
     auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return;
 
-    PatchImportDirectory(mod, base, nt, specs);
+    if (g_importPatchedModules.find(mod) == g_importPatchedModules.end()) {
+        PatchImportDirectory(mod, base, nt, specs);
+        g_importPatchedModules.insert(mod);
+    }
+    // Always re-scan delay-load IAT so newly resolved delay-load slots are captured
     PatchDelayImportDirectory(mod, base, nt, specs);
-    g_patchedModules.insert(mod);
 }
 
 } // namespace
@@ -185,7 +188,6 @@ size_t EnsureExplorerIatHooks(const std::vector<IatHookSpec>& specs) {
     for (size_t i = 0; i < count; ++i) {
         HMODULE mod = mods[i];
         if (!mod) continue;
-        if (g_patchedModules.find(mod) != g_patchedModules.end()) continue;
 
         wchar_t path[MAX_PATH]{};
         if (GetModuleFileNameW(mod, path, MAX_PATH) == 0) continue;
@@ -193,7 +195,7 @@ size_t EnsureExplorerIatHooks(const std::vector<IatHookSpec>& specs) {
 
         PatchSingleModuleLocked(mod, specs);
     }
-    size_t result = g_patchedModules.size();
+    size_t result = g_importPatchedModules.size();
     ReleaseSRWLockExclusive(&g_iatLock);
     return result;
 }
@@ -217,13 +219,13 @@ void UninstallAllIatHooks() {
         }
     }
     g_patchedSlots.clear();
-    g_patchedModules.clear();
+    g_importPatchedModules.clear();
     ReleaseSRWLockExclusive(&g_iatLock);
 }
 
 size_t GetPatchedIatModuleCount() {
     AcquireSRWLockShared(&g_iatLock);
-    size_t n = g_patchedModules.size();
+    size_t n = g_importPatchedModules.size();
     ReleaseSRWLockShared(&g_iatLock);
     return n;
 }
